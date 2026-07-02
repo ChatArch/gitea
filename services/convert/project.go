@@ -7,10 +7,11 @@ import (
 	"context"
 	"fmt"
 
-	project_model "code.gitea.io/gitea/models/project"
-	user_model "code.gitea.io/gitea/models/user"
-	"code.gitea.io/gitea/modules/container"
-	api "code.gitea.io/gitea/modules/structs"
+	"gitea.dev/models/db"
+	project_model "gitea.dev/models/project"
+	user_model "gitea.dev/models/user"
+	"gitea.dev/modules/container"
+	api "gitea.dev/modules/structs"
 )
 
 func ProjectTemplateTypeToString(t project_model.TemplateType) string {
@@ -92,6 +93,56 @@ func loadProjectCreators(ctx context.Context, projects []*project_model.Project,
 	return user_model.GetUsersMapByIDs(ctx, idSet.Values())
 }
 
+func loadProjectColumnIssueCounts(ctx context.Context, columns []*project_model.Column) (map[int64]int64, error) {
+	idSet := container.Set[int64]{}
+	projectIDs := container.Set[int64]{}
+	defaultColumnByProject := map[int64]int64{}
+	for _, column := range columns {
+		if column.ID > 0 {
+			idSet.Add(column.ID)
+		}
+		if column.ProjectID > 0 {
+			projectIDs.Add(column.ProjectID)
+		}
+		if column.Default {
+			defaultColumnByProject[column.ProjectID] = column.ID
+		}
+	}
+	if len(idSet) == 0 {
+		return map[int64]int64{}, nil
+	}
+
+	queryColumnIDs := idSet.Values()
+	if len(defaultColumnByProject) > 0 {
+		queryColumnIDs = append(queryColumnIDs, 0)
+	}
+	rows := make([]struct {
+		ProjectID       int64 `xorm:"project_id"`
+		ProjectColumnID int64 `xorm:"project_board_id"`
+		Count           int64 `xorm:"count"`
+	}, 0, len(idSet))
+	if err := db.GetEngine(ctx).Table("project_issue").
+		Select("project_id, project_board_id, count(*) AS count").
+		In("project_id", projectIDs.Values()).
+		In("project_board_id", queryColumnIDs).
+		GroupBy("project_id, project_board_id").
+		Find(&rows); err != nil {
+		return nil, err
+	}
+
+	counts := make(map[int64]int64, len(rows))
+	for _, row := range rows {
+		columnID := row.ProjectColumnID
+		if columnID == 0 {
+			columnID = defaultColumnByProject[row.ProjectID]
+		}
+		if columnID > 0 {
+			counts[columnID] += row.Count
+		}
+	}
+	return counts, nil
+}
+
 // ToProject converts a project_model.Project to api.Project.
 // Caller is expected to preload p.Repo / p.Owner to avoid N+1 lookups.
 func ToProject(ctx context.Context, p *project_model.Project, doer *user_model.User) *api.Project {
@@ -142,6 +193,8 @@ func toProject(ctx context.Context, p *project_model.Project, doer *user_model.U
 
 func ToProjectColumn(ctx context.Context, column *project_model.Column, doer *user_model.User) *api.ProjectColumn {
 	creators, _ := loadProjectCreators(ctx, nil, []*project_model.Column{column})
+	counts, _ := loadProjectColumnIssueCounts(ctx, []*project_model.Column{column})
+	column.NumIssues = counts[column.ID]
 	return toProjectColumn(ctx, column, doer, creators)
 }
 
@@ -174,8 +227,10 @@ func ToProjectList(ctx context.Context, projects []*project_model.Project, doer 
 
 func ToProjectColumnList(ctx context.Context, columns []*project_model.Column, doer *user_model.User) []*api.ProjectColumn {
 	creators, _ := loadProjectCreators(ctx, nil, columns)
+	counts, _ := loadProjectColumnIssueCounts(ctx, columns)
 	result := make([]*api.ProjectColumn, len(columns))
 	for i, column := range columns {
+		column.NumIssues = counts[column.ID]
 		result[i] = toProjectColumn(ctx, column, doer, creators)
 	}
 	return result

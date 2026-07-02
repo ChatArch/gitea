@@ -9,8 +9,8 @@ import (
 
 // Project represents a project.
 //
-// Gitea projects can only contain issues — note cards and pull requests are
-// not modeled as project items.
+// Gitea project cards are backed by issue records and can include pull
+// requests, matching the web project-sidebar behavior.
 //
 // swagger:model
 type Project struct {

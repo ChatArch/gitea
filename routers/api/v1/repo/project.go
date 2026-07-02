@@ -8,17 +8,17 @@ import (
 	"net/http"
 	"slices"
 
-	"code.gitea.io/gitea/models/db"
-	issues_model "code.gitea.io/gitea/models/issues"
-	project_model "code.gitea.io/gitea/models/project"
-	"code.gitea.io/gitea/modules/optional"
-	api "code.gitea.io/gitea/modules/structs"
-	"code.gitea.io/gitea/modules/web"
-	"code.gitea.io/gitea/routers/api/v1/utils"
-	"code.gitea.io/gitea/routers/common"
-	"code.gitea.io/gitea/services/context"
-	"code.gitea.io/gitea/services/convert"
-	project_service "code.gitea.io/gitea/services/projects"
+	"gitea.dev/models/db"
+	issues_model "gitea.dev/models/issues"
+	project_model "gitea.dev/models/project"
+	"gitea.dev/modules/optional"
+	api "gitea.dev/modules/structs"
+	"gitea.dev/modules/web"
+	"gitea.dev/routers/api/v1/utils"
+	"gitea.dev/routers/common"
+	"gitea.dev/services/context"
+	"gitea.dev/services/convert"
+	project_service "gitea.dev/services/projects"
 )
 
 func getRepoProjectByID(ctx *context.APIContext) *project_model.Project {
@@ -86,7 +86,7 @@ func ListProjects(ctx *context.APIContext) {
 	// swagger:operation GET /repos/{owner}/{repo}/projects repository repoListProjects
 	// ---
 	// summary: List projects in a repository
-	// description: Gitea projects only contain issues — note cards and pull requests are not modeled as project items.
+	// description: Gitea project cards are backed by issue records and can include pull requests.
 	// produces:
 	// - application/json
 	// parameters:
@@ -154,7 +154,7 @@ func GetProject(ctx *context.APIContext) {
 	// swagger:operation GET /repos/{owner}/{repo}/projects/{id} repository repoGetProject
 	// ---
 	// summary: Get a single project
-	// description: Gitea projects only contain issues — note cards and pull requests are not modeled as project items.
+	// description: Gitea project cards are backed by issue records and can include pull requests.
 	// produces:
 	// - application/json
 	// parameters:
@@ -586,6 +586,12 @@ func EditProjectColumn(ctx *context.APIContext) {
 		ctx.APIErrorInternal(err)
 		return
 	}
+	if form.Sorting != nil && *form.Sorting == 0 {
+		if _, err := db.GetEngine(ctx).ID(column.ID).Cols("sorting").Update(column); err != nil {
+			ctx.APIErrorInternal(err)
+			return
+		}
+	}
 
 	ctx.JSON(http.StatusOK, convert.ToProjectColumn(ctx, column, ctx.Doer))
 }
@@ -633,6 +639,10 @@ func DeleteProjectColumn(ctx *context.APIContext) {
 	if rejectIfClosed(ctx, project) {
 		return
 	}
+	if column.Default {
+		ctx.APIError(http.StatusForbidden, "cannot delete the default project column")
+		return
+	}
 
 	if err := project_model.DeleteColumnByID(ctx, column.ID); err != nil {
 		ctx.APIErrorInternal(err)
@@ -647,7 +657,7 @@ func ListProjectColumnIssues(ctx *context.APIContext) {
 	// swagger:operation GET /repos/{owner}/{repo}/projects/{id}/columns/{column_id}/issues repository repoListProjectColumnIssues
 	// ---
 	// summary: List issues in a project column
-	// description: Gitea projects only contain issues — note cards and pull requests are not modeled as project items.
+	// description: Gitea project cards are backed by issue records and can include pull requests.
 	// produces:
 	// - application/json
 	// parameters:
@@ -693,11 +703,16 @@ func ListProjectColumnIssues(ctx *context.APIContext) {
 	}
 
 	listOptions := utils.GetListOptions(ctx)
+	projectColumnIDs := []int64{column.ID}
+	if column.Default {
+		projectColumnIDs = append(projectColumnIDs, 0)
+	}
 	issuesOpts := &issues_model.IssuesOptions{
-		Paginator:  &listOptions,
-		RepoIDs:    []int64{ctx.Repo.Repository.ID},
-		ProjectIDs: []int64{column.ProjectID},
-		SortType:   issues_model.SortTypeProjectColumnSorting,
+		Paginator:        &listOptions,
+		RepoIDs:          []int64{ctx.Repo.Repository.ID},
+		ProjectIDs:       []int64{column.ProjectID},
+		ProjectColumnIDs: projectColumnIDs,
+		SortType:         issues_model.SortTypeProjectColumnSorting,
 	}
 
 	count, err := issues_model.CountIssues(ctx, issuesOpts)
@@ -722,7 +737,7 @@ func AddIssueToProjectColumn(ctx *context.APIContext) {
 	// swagger:operation POST /repos/{owner}/{repo}/projects/{id}/columns/{column_id}/issues/{issue_id} repository repoAddIssueToProjectColumn
 	// ---
 	// summary: Add an issue to a project column
-	// description: Gitea projects only contain issues — note cards and pull requests cannot be added.
+	// description: Add an issue or pull request card to a project column.
 	// consumes:
 	// - application/json
 	// produces:
@@ -850,7 +865,13 @@ func assignIssueToProjectColumn(ctx *context.APIContext, add bool) {
 		currentProjectIDs = append(currentProjectIDs, p.ID)
 	}
 	if !add {
-		exists, err := project_model.IsIssueInColumn(ctx, issue.ID, column.ProjectID, column.ID)
+		existsQuery := db.GetEngine(ctx).Where("issue_id=? AND project_id=?", issue.ID, column.ProjectID)
+		if column.Default {
+			existsQuery = existsQuery.And("project_board_id=0 OR project_board_id=?", column.ID)
+		} else {
+			existsQuery = existsQuery.And("project_board_id=?", column.ID)
+		}
+		exists, err := existsQuery.Exist(&project_model.ProjectIssue{})
 		if err != nil {
 			ctx.APIErrorInternal(err)
 			return
@@ -953,17 +974,13 @@ func MoveProjectIssue(ctx *context.APIContext) {
 
 	form := web.GetForm(ctx).(*api.MoveProjectIssueOption)
 
-	column, err := project_model.GetColumn(ctx, form.ColumnID)
+	column, err := project_model.GetColumnByIDAndProjectID(ctx, form.ColumnID, project.ID)
 	if err != nil {
 		if project_model.IsErrProjectColumnNotExist(err) {
-			ctx.APIError(http.StatusUnprocessableEntity, "target column does not exist")
+			ctx.APIError(http.StatusUnprocessableEntity, "target column does not exist in this project")
 		} else {
 			ctx.APIErrorInternal(err)
 		}
-		return
-	}
-	if column.ProjectID != project.ID {
-		ctx.APIError(http.StatusUnprocessableEntity, "target column does not belong to this project")
 		return
 	}
 

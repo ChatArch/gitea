@@ -8,14 +8,15 @@ import (
 	"net/http"
 	"testing"
 
-	auth_model "code.gitea.io/gitea/models/auth"
-	issues_model "code.gitea.io/gitea/models/issues"
-	project_model "code.gitea.io/gitea/models/project"
-	repo_model "code.gitea.io/gitea/models/repo"
-	"code.gitea.io/gitea/models/unittest"
-	user_model "code.gitea.io/gitea/models/user"
-	api "code.gitea.io/gitea/modules/structs"
-	"code.gitea.io/gitea/tests"
+	auth_model "gitea.dev/models/auth"
+	"gitea.dev/models/db"
+	issues_model "gitea.dev/models/issues"
+	project_model "gitea.dev/models/project"
+	repo_model "gitea.dev/models/repo"
+	"gitea.dev/models/unittest"
+	user_model "gitea.dev/models/user"
+	api "gitea.dev/modules/structs"
+	"gitea.dev/tests"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -33,6 +34,7 @@ func TestAPIProjects(t *testing.T) {
 	t.Run("UpdateProjectColumn", testAPIUpdateProjectColumn)
 	t.Run("DeleteProjectColumn", testAPIDeleteProjectColumn)
 	t.Run("AddIssueToProjectColumn", testAPIAddIssueToProjectColumn)
+	t.Run("MoveProjectIssue", testAPIMoveProjectIssue)
 	t.Run("RemoveIssueFromProjectColumn", testAPIRemoveIssueFromProjectColumn)
 	t.Run("ListProjectColumnIssues", testAPIListProjectColumnIssues)
 	t.Run("Permissions", testAPIProjectPermissions)
@@ -280,6 +282,7 @@ func testAPIListProjectColumns(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Create test columns
+	var firstColumn *project_model.Column
 	for i := 1; i <= 3; i++ {
 		column := &project_model.Column{
 			Title:     fmt.Sprintf("Column %d", i),
@@ -288,7 +291,15 @@ func testAPIListProjectColumns(t *testing.T) {
 		}
 		err = project_model.NewColumn(t.Context(), column)
 		assert.NoError(t, err)
+		if i == 1 {
+			firstColumn = column
+		}
 	}
+	issue := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 1, RepoID: repo.ID})
+	err = issues_model.IssueAssignOrRemoveProject(t.Context(), issue, owner, []int64{project.ID})
+	assert.NoError(t, err)
+	err = project_model.MoveIssueToColumn(t.Context(), issue.ID, project.ID, firstColumn.ID)
+	assert.NoError(t, err)
 
 	token := getUserToken(t, owner.Name, auth_model.AccessTokenScopeReadIssue)
 
@@ -301,8 +312,11 @@ func testAPIListProjectColumns(t *testing.T) {
 	DecodeJSON(t, resp, &columns)
 	assert.Len(t, columns, 3)
 	assert.Equal(t, "Column 1", columns[0].Title)
+	assert.EqualValues(t, 1, columns[0].NumIssues)
 	assert.Equal(t, "Column 2", columns[1].Title)
+	assert.EqualValues(t, 0, columns[1].NumIssues)
 	assert.Equal(t, "Column 3", columns[2].Title)
+	assert.EqualValues(t, 0, columns[2].NumIssues)
 	assert.Equal(t, "3", resp.Header().Get("X-Total-Count"))
 
 	// Test pagination: page 1 with limit 2 returns first 2 columns, total count still 3
@@ -428,6 +442,23 @@ func testAPIUpdateProjectColumn(t *testing.T) {
 	DecodeJSON(t, resp, &updatedColumn)
 	assert.Equal(t, newColor, updatedColumn.Color)
 
+	// Test updating column sorting, including setting it back to zero
+	sortingOne := 1
+	req = NewRequestWithJSON(t, "PATCH", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/columns/%d", owner.Name, repo.Name, project.ID, column.ID), &api.EditProjectColumnOption{
+		Sorting: &sortingOne,
+	}).AddTokenAuth(token)
+	resp = MakeRequest(t, req, http.StatusOK)
+	DecodeJSON(t, resp, &updatedColumn)
+	assert.Equal(t, sortingOne, updatedColumn.Sorting)
+
+	sortingZero := 0
+	req = NewRequestWithJSON(t, "PATCH", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/columns/%d", owner.Name, repo.Name, project.ID, column.ID), &api.EditProjectColumnOption{
+		Sorting: &sortingZero,
+	}).AddTokenAuth(token)
+	resp = MakeRequest(t, req, http.StatusOK)
+	DecodeJSON(t, resp, &updatedColumn)
+	assert.Equal(t, sortingZero, updatedColumn.Sorting)
+
 	// Test updating non-existent column
 	req = NewRequestWithJSON(t, "PATCH", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/columns/99999", owner.Name, repo.Name, project.ID), &api.EditProjectColumnOption{
 		Title: &newTitle,
@@ -459,8 +490,25 @@ func testAPIDeleteProjectColumn(t *testing.T) {
 
 	token := getUserToken(t, owner.Name, auth_model.AccessTokenScopeWriteIssue)
 
+	projectWithDefault := &project_model.Project{
+		Title:        "Project for Default Column Deletion",
+		RepoID:       repo.ID,
+		Type:         project_model.TypeRepository,
+		CreatorID:    owner.ID,
+		TemplateType: project_model.TemplateTypeBasicKanban,
+	}
+	err = project_model.NewProject(t.Context(), projectWithDefault)
+	assert.NoError(t, err)
+	defaultColumn, err := projectWithDefault.MustDefaultColumn(t.Context())
+	assert.NoError(t, err)
+
+	// Test deleting the default column
+	req := NewRequestf(t, "DELETE", "/api/v1/repos/%s/%s/projects/%d/columns/%d", owner.Name, repo.Name, projectWithDefault.ID, defaultColumn.ID).
+		AddTokenAuth(token)
+	MakeRequest(t, req, http.StatusForbidden)
+
 	// Test deleting the column
-	req := NewRequestf(t, "DELETE", "/api/v1/repos/%s/%s/projects/%d/columns/%d", owner.Name, repo.Name, project.ID, column.ID).
+	req = NewRequestf(t, "DELETE", "/api/v1/repos/%s/%s/projects/%d/columns/%d", owner.Name, repo.Name, project.ID, column.ID).
 		AddTokenAuth(token)
 	MakeRequest(t, req, http.StatusNoContent)
 
@@ -537,6 +585,83 @@ func testAPIAddIssueToProjectColumn(t *testing.T) {
 	// Test adding to non-existent column
 	req = NewRequestWithJSON(t, "POST", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/columns/99999/issues/%d", owner.Name, repo.Name, project.ID, issue.ID), nil).AddTokenAuth(token)
 	MakeRequest(t, req, http.StatusNotFound)
+
+	// Test adding pull request to column, matching the web UI project-card behavior
+	req = NewRequestWithJSON(t, "POST", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/columns/%d/issues/%d", owner.Name, repo.Name, project.ID, column1.ID, 2), nil).AddTokenAuth(token)
+	MakeRequest(t, req, http.StatusCreated)
+	unittest.AssertExistsAndLoadBean(t, &project_model.ProjectIssue{
+		ProjectID:       project.ID,
+		IssueID:         2,
+		ProjectColumnID: column1.ID,
+	})
+}
+
+func testAPIMoveProjectIssue(t *testing.T) {
+	repo := unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})
+	owner := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: repo.OwnerID})
+	issue := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 1, RepoID: repo.ID})
+	pull := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 2, RepoID: repo.ID})
+
+	project := &project_model.Project{
+		Title:        "Project for Issue Move",
+		RepoID:       repo.ID,
+		Type:         project_model.TypeRepository,
+		CreatorID:    owner.ID,
+		TemplateType: project_model.TemplateTypeNone,
+	}
+	err := project_model.NewProject(t.Context(), project)
+	assert.NoError(t, err)
+
+	column1 := &project_model.Column{Title: "Column 1", ProjectID: project.ID, CreatorID: owner.ID}
+	err = project_model.NewColumn(t.Context(), column1)
+	assert.NoError(t, err)
+	column2 := &project_model.Column{Title: "Column 2", ProjectID: project.ID, CreatorID: owner.ID}
+	err = project_model.NewColumn(t.Context(), column2)
+	assert.NoError(t, err)
+
+	otherProject := &project_model.Project{
+		Title:        "Other Project for Issue Move",
+		RepoID:       repo.ID,
+		Type:         project_model.TypeRepository,
+		CreatorID:    owner.ID,
+		TemplateType: project_model.TemplateTypeNone,
+	}
+	err = project_model.NewProject(t.Context(), otherProject)
+	assert.NoError(t, err)
+	otherColumn := &project_model.Column{Title: "Other Column", ProjectID: otherProject.ID, CreatorID: owner.ID}
+	err = project_model.NewColumn(t.Context(), otherColumn)
+	assert.NoError(t, err)
+
+	err = issues_model.IssueAssignOrRemoveProject(t.Context(), issue, owner, []int64{project.ID})
+	assert.NoError(t, err)
+	err = project_model.MoveIssueToColumn(t.Context(), issue.ID, project.ID, column1.ID)
+	assert.NoError(t, err)
+	err = issues_model.IssueAssignOrRemoveProject(t.Context(), pull, owner, []int64{project.ID})
+	assert.NoError(t, err)
+
+	token := getUserToken(t, owner.Name, auth_model.AccessTokenScopeWriteIssue)
+	sorting := int64(0)
+	req := NewRequestWithJSON(t, "POST", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/issues/%d/move", owner.Name, repo.Name, project.ID, issue.ID), &api.MoveProjectIssueOption{
+		ColumnID: column2.ID,
+		Sorting:  &sorting,
+	}).AddTokenAuth(token)
+	MakeRequest(t, req, http.StatusNoContent)
+
+	projectIssue := unittest.AssertExistsAndLoadBean(t, &project_model.ProjectIssue{ProjectID: project.ID, IssueID: issue.ID})
+	assert.Equal(t, column2.ID, projectIssue.ProjectColumnID)
+	assert.EqualValues(t, 0, projectIssue.Sorting)
+
+	req = NewRequestWithJSON(t, "POST", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/issues/%d/move", owner.Name, repo.Name, project.ID, issue.ID), &api.MoveProjectIssueOption{
+		ColumnID: otherColumn.ID,
+	}).AddTokenAuth(token)
+	MakeRequest(t, req, http.StatusUnprocessableEntity)
+
+	req = NewRequestWithJSON(t, "POST", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/issues/%d/move", owner.Name, repo.Name, project.ID, pull.ID), &api.MoveProjectIssueOption{
+		ColumnID: column1.ID,
+	}).AddTokenAuth(token)
+	MakeRequest(t, req, http.StatusNoContent)
+	projectIssue = unittest.AssertExistsAndLoadBean(t, &project_model.ProjectIssue{ProjectID: project.ID, IssueID: pull.ID})
+	assert.Equal(t, column1.ID, projectIssue.ProjectColumnID)
 }
 
 func testAPIListProjectColumnIssues(t *testing.T) {
@@ -544,6 +669,7 @@ func testAPIListProjectColumnIssues(t *testing.T) {
 	owner := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: repo.OwnerID})
 	issue := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 1})
 	pull := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 2})
+	otherIssue := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 3})
 
 	project := &project_model.Project{
 		Title:        "Project for Column Issues",
@@ -562,10 +688,25 @@ func testAPIListProjectColumnIssues(t *testing.T) {
 	}
 	err = project_model.NewColumn(t.Context(), column)
 	assert.NoError(t, err)
+	otherColumn := &project_model.Column{
+		Title:     "Other Column for Issues",
+		ProjectID: project.ID,
+		CreatorID: owner.ID,
+	}
+	err = project_model.NewColumn(t.Context(), otherColumn)
+	assert.NoError(t, err)
 
 	err = issues_model.IssueAssignOrRemoveProject(t.Context(), issue, owner, []int64{project.ID})
 	assert.NoError(t, err)
+	err = project_model.MoveIssueToColumn(t.Context(), issue.ID, project.ID, column.ID)
+	assert.NoError(t, err)
 	err = issues_model.IssueAssignOrRemoveProject(t.Context(), pull, owner, []int64{project.ID})
+	assert.NoError(t, err)
+	err = project_model.MoveIssueToColumn(t.Context(), pull.ID, project.ID, column.ID)
+	assert.NoError(t, err)
+	err = issues_model.IssueAssignOrRemoveProject(t.Context(), otherIssue, owner, []int64{project.ID})
+	assert.NoError(t, err)
+	err = project_model.MoveIssueToColumn(t.Context(), otherIssue.ID, project.ID, otherColumn.ID)
 	assert.NoError(t, err)
 
 	token := getUserToken(t, owner.Name, auth_model.AccessTokenScopeReadIssue)
@@ -584,6 +725,40 @@ func testAPIListProjectColumnIssues(t *testing.T) {
 	}
 	assert.Contains(t, issueIDs, issue.ID)
 	assert.Contains(t, issueIDs, pull.ID)
+	assert.NotContains(t, issueIDs, otherIssue.ID)
+
+	defaultProject := &project_model.Project{
+		Title:        "Project for Default Column Legacy Issues",
+		RepoID:       repo.ID,
+		Type:         project_model.TypeRepository,
+		CreatorID:    owner.ID,
+		TemplateType: project_model.TemplateTypeBasicKanban,
+	}
+	err = project_model.NewProject(t.Context(), defaultProject)
+	assert.NoError(t, err)
+	defaultColumn, err := defaultProject.MustDefaultColumn(t.Context())
+	assert.NoError(t, err)
+	err = db.Insert(t.Context(), &project_model.ProjectIssue{
+		IssueID:         pull.ID,
+		ProjectID:       defaultProject.ID,
+		ProjectColumnID: 0,
+	})
+	assert.NoError(t, err)
+
+	req = NewRequestf(t, "GET", "/api/v1/repos/%s/%s/projects/%d/columns/%d/issues", owner.Name, repo.Name, defaultProject.ID, defaultColumn.ID).
+		AddTokenAuth(token)
+	resp = MakeRequest(t, req, http.StatusOK)
+	DecodeJSON(t, resp, &issues)
+	assert.Len(t, issues, 1)
+	assert.Equal(t, pull.ID, issues[0].ID)
+
+	req = NewRequestf(t, "GET", "/api/v1/repos/%s/%s/projects/%d/columns", owner.Name, repo.Name, defaultProject.ID).
+		AddTokenAuth(token)
+	resp = MakeRequest(t, req, http.StatusOK)
+	var columns []*api.ProjectColumn
+	DecodeJSON(t, resp, &columns)
+	assert.NotEmpty(t, columns)
+	assert.EqualValues(t, 1, columns[0].NumIssues)
 }
 
 func testAPIRemoveIssueFromProjectColumn(t *testing.T) {
@@ -637,6 +812,32 @@ func testAPIRemoveIssueFromProjectColumn(t *testing.T) {
 
 	unittest.AssertNotExistsBean(t, &project_model.ProjectIssue{
 		ProjectID: project.ID,
+		IssueID:   issue.ID,
+	})
+
+	defaultProject := &project_model.Project{
+		Title:        "Project for Default Column Legacy Removal",
+		RepoID:       repo.ID,
+		Type:         project_model.TypeRepository,
+		CreatorID:    owner.ID,
+		TemplateType: project_model.TemplateTypeBasicKanban,
+	}
+	err = project_model.NewProject(t.Context(), defaultProject)
+	assert.NoError(t, err)
+	defaultColumn, err := defaultProject.MustDefaultColumn(t.Context())
+	assert.NoError(t, err)
+	err = db.Insert(t.Context(), &project_model.ProjectIssue{
+		IssueID:         issue.ID,
+		ProjectID:       defaultProject.ID,
+		ProjectColumnID: 0,
+	})
+	assert.NoError(t, err)
+
+	req = NewRequestWithJSON(t, "DELETE", fmt.Sprintf("/api/v1/repos/%s/%s/projects/%d/columns/%d/issues/%d", owner.Name, repo.Name, defaultProject.ID, defaultColumn.ID, issue.ID), nil).
+		AddTokenAuth(token)
+	MakeRequest(t, req, http.StatusNoContent)
+	unittest.AssertNotExistsBean(t, &project_model.ProjectIssue{
+		ProjectID: defaultProject.ID,
 		IssueID:   issue.ID,
 	})
 }
