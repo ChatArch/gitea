@@ -17,6 +17,9 @@ func ToSearchOptions(keyword string, opts *issues_model.IssuesOptions) *SearchOp
 	if opts.IssueIDs != nil {
 		setting.PanicInDevOrTesting("Indexer SearchOptions doesn't support IssueIDs")
 	}
+	if opts.ProjectColumnIDs != nil {
+		setting.PanicInDevOrTesting("Indexer SearchOptions doesn't support ProjectColumnIDs")
+	}
 	searchOpt := &SearchOptions{
 		Keyword:    keyword,
 		RepoIDs:    opts.RepoIDs,
@@ -97,7 +100,7 @@ func ToSearchOptions(keyword string, opts *issues_model.IssuesOptions) *SearchOp
 		searchOpt.SortBy = SortByDeadlineAsc
 	case "farduedate":
 		searchOpt.SortBy = SortByDeadlineDesc
-	case "priority", "priorityrepo", "project-column-sorting":
+	case "priority", "priorityrepo", issues_model.SortTypeProjectColumnSorting:
 		// Unsupported sort type for search
 		fallthrough
 	default:

@@ -213,3 +213,51 @@ func Test_Projects(t *testing.T) {
 		require.Equal(t, "user2", assignees[2].Name)
 	})
 }
+
+func TestMoveIssuesOnProjectColumnScopesUpdateToProject(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+
+	doer := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 1})
+	repo1 := unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 1})
+	issue := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 1, RepoID: repo1.ID})
+
+	project1 := &project_model.Project{
+		Title:        "project one for move scope",
+		RepoID:       repo1.ID,
+		Type:         project_model.TypeRepository,
+		TemplateType: project_model.TemplateTypeBasicKanban,
+	}
+	require.NoError(t, project_model.NewProject(t.Context(), project1))
+	defer func() { assert.NoError(t, project_model.DeleteProjectByID(t.Context(), project1.ID)) }()
+
+	project2 := &project_model.Project{
+		Title:        "project two for move scope",
+		RepoID:       repo1.ID,
+		Type:         project_model.TypeRepository,
+		TemplateType: project_model.TemplateTypeBasicKanban,
+	}
+	require.NoError(t, project_model.NewProject(t.Context(), project2))
+	defer func() { assert.NoError(t, project_model.DeleteProjectByID(t.Context(), project2.ID)) }()
+
+	project1DefaultColumn, err := project1.MustDefaultColumn(t.Context())
+	require.NoError(t, err)
+	project1TargetColumn := &project_model.Column{
+		Title:     "project one target column",
+		ProjectID: project1.ID,
+		CreatorID: doer.ID,
+	}
+	require.NoError(t, project_model.NewColumn(t.Context(), project1TargetColumn))
+
+	project2DefaultColumn, err := project2.MustDefaultColumn(t.Context())
+	require.NoError(t, err)
+	require.NotEqual(t, project1DefaultColumn.ID, project2DefaultColumn.ID)
+
+	require.NoError(t, issues_model.IssueAssignOrRemoveProject(t.Context(), issue, doer, []int64{project1.ID, project2.ID}))
+
+	require.NoError(t, MoveIssuesOnProjectColumn(t.Context(), doer, project1TargetColumn, map[int64]int64{0: issue.ID}))
+
+	projectColumnMap, err := issue.ProjectColumnMap(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, project1TargetColumn.ID, projectColumnMap[project1.ID])
+	assert.Equal(t, project2DefaultColumn.ID, projectColumnMap[project2.ID])
+}
