@@ -1,0 +1,179 @@
+name: chatarch-release
+
+"on":
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, for example v1.27.0-chatarch.1"
+        required: true
+        type: string
+      target_ref:
+        description: "Branch or commit SHA to tag when create_tag is true"
+        required: true
+        default: "rex/main"
+        type: string
+      create_tag:
+        description: "Create and push the tag before creating the GitHub Release"
+        required: true
+        default: true
+        type: boolean
+      draft:
+        description: "Create the GitHub Release as draft"
+        required: true
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark the GitHub Release as prerelease"
+        required: true
+        default: true
+        type: boolean
+      title:
+        description: "Optional release title; defaults to the tag"
+        required: false
+        type: string
+      notes:
+        description: "Optional release notes; defaults to a ChatArch downstream note"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create ChatArch Gitea release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag must look like vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-suffix, got: $TAG" >&2
+            exit 1
+          fi
+          git check-ref-format "refs/tags/$TAG"
+
+          if [[ "$TARGET_REF" != "rex/main" && ! "$TARGET_REF" =~ ^refs/heads/[A-Za-z0-9._/-]+$ && ! "$TARGET_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "target_ref must be rex/main, refs/heads/<branch>, or a full commit SHA, got: $TARGET_REF" >&2
+            exit 1
+          fi
+
+          if [[ "$TITLE" == *$'\n'* || "$TITLE" == *$'\r'* ]]; then
+            echo "title must be a single line" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.target_ref }}
+
+      - name: Prepare release metadata
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+
+          title="$TITLE"
+          if [[ -z "$title" ]]; then
+            title="$TAG"
+          fi
+
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          if [[ -n "$NOTES" ]]; then
+            printf '%s\n' "$NOTES" > "$notes_file"
+          else
+            cat > "$notes_file" <<EOF
+          ChatArch downstream Gitea release for $TAG.
+
+          This release is created from the ChatArch-maintained Gitea fork.
+          EOF
+          fi
+
+          {
+            echo "title<<__CHATARCH_RELEASE_TITLE__"
+            echo "$title"
+            echo "__CHATARCH_RELEASE_TITLE__"
+            echo "notes_file=$notes_file"
+            echo "target_sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create tag if requested
+        if: ${{ inputs.create_tag }}
+        env:
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+        run: |
+          set -euo pipefail
+
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag already exists on origin: $TAG" >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "$TITLE"
+          git push origin "refs/tags/$TAG"
+
+      - name: Verify existing tag when create_tag is false
+        if: ${{ ! inputs.create_tag }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag does not exist on origin and create_tag=false: $TAG" >&2
+            exit 1
+          fi
+
+      - name: Resolve release tag commit
+        id: release_ref
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          echo "release_sha=$(git rev-list -n 1 "$TAG")" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+          DRAFT: ${{ inputs.draft }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          args=("$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --verify-tag)
+          if [[ "$DRAFT" == "true" ]]; then
+            args+=(--draft)
+          fi
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "${args[@]}"
+
+      - name: Print release summary
+        env:
+          TAG: ${{ inputs.tag }}
+          RELEASE_SHA: ${{ steps.release_ref.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          echo "Created ChatArch Gitea release for $TAG at $RELEASE_SHA"
