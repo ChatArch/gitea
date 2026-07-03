@@ -4,7 +4,7 @@ name: chatarch-release
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish, for example v1.27.0-chatarch.1"
+        description: "Release tag to publish, for example chatarch-v1.27.0.1"
         required: true
         type: string
       target_ref:
@@ -56,8 +56,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Tag must look like vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-suffix, got: $TAG" >&2
+          if [[ ! "$TAG" =~ ^chatarch-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag must look like chatarch-vMAJOR.MINOR.PATCH or chatarch-vMAJOR.MINOR.PATCH-suffix, got: $TAG" >&2
             exit 1
           fi
           git check-ref-format "refs/tags/$TAG"
@@ -98,7 +98,7 @@ jobs:
             cat > "$notes_file" <<EOF
           ChatArch downstream Gitea release for $TAG.
 
-          This release is created from the ChatArch-maintained Gitea fork.
+          This release uses a chatarch-v* tag prefix to avoid triggering upstream Gitea official release workflows.
           EOF
           fi
 
