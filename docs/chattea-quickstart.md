@@ -4,6 +4,8 @@
 
 它假设 Gitea 服务已经按 [ChatArch Gitea 本地服务运维](chatarch-local-service.md) 跑起来，并且当前机器可以读取受限 env 文件。
 
+如果想先获得全局命令视图，先看 [ChatTea CLI Tree](chattea-cli-tree.md)。那份文档列出每个 command/subcommand 的用途，也作为后续 CLI 能力 review 的入口。
+
 ## 真实案例
 
 本次真实运行使用的对象：
